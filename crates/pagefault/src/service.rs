@@ -277,8 +277,9 @@ impl Service {
             .collect();
         let evicted_tokens: usize = infos[..recent_start].iter().map(|i| i.tokens).sum();
         let kept_tokens: usize = kept.iter().map(|k| k.tokens).sum();
+        let graph = if self.store.name().starts_with("hydradb") { "the HydraDB memory graph" } else { "the memory graph" };
         let mut md = format!(
-            "## Context paged out by pagefault\n{} earlier steps ({} tokens) moved to the HydraDB memory graph. {} steps the next work most likely needs were restored below. Anything else is one `recall` away.\n",
+            "## Context paged out by pagefault\n{} earlier steps ({} tokens) moved to {graph}. {} steps the next work most likely needs were restored below. Anything else is one `recall` away.\n",
             recent_start, evicted_tokens, kept.len()
         );
         if !in_memory.is_empty() {

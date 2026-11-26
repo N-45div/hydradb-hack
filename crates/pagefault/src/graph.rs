@@ -1,6 +1,7 @@
 //! Repo memory graph: entities shared across sessions of one repository, with
 //! learned edge weights. `MemGraph` is the in-process mirror; `HydraStore`
-//! (see `hydra.rs`) persists and traverses the same graph in HydraDB.
+//! (see `hydra.rs`) persists and traverses the same graph in HydraDB, and
+//! `SqliteStore` (see `sqlite.rs`) keeps it in one local file.
 
 use crate::extract::{Ent, Kind};
 use serde::{Deserialize, Serialize};
@@ -176,6 +177,60 @@ pub trait GraphStore: Send {
     }
 }
 
+/// `GraphStore::paths` for stores that walk out-edges themselves (`MemStore`,
+/// `SqliteStore`): simple paths of one or two edges, in a deterministic order.
+/// `out` returns a vertex's out-edges over every kind; `label` names a vertex.
+pub(crate) fn walk_paths(
+    mut out: impl FnMut(u64) -> anyhow::Result<Vec<Edge>>,
+    label: impl Fn(u64) -> Option<String>,
+    sources: &[(u64, String)],
+    targets: &[(u64, String)],
+    kinds: &[EdgeKind],
+    max_len: usize,
+    per_pair: usize,
+) -> anyhow::Result<Vec<GPath>> {
+    let tset: std::collections::HashSet<u64> = targets.iter().map(|t| t.0).collect();
+    let mut res = Vec::new();
+    let mut per: HashMap<(u64, u64), usize> = HashMap::new();
+    for (s, _) in sources {
+        let mut firsts: Vec<Edge> = out(*s)?.into_iter().filter(|e| kinds.contains(&e.kind)).collect();
+        firsts.sort_by_key(|e| (e.dst, e.kind));
+        for e1 in &firsts {
+            if e1.dst != *s && tset.contains(&e1.dst) {
+                let c = per.entry((*s, e1.dst)).or_insert(0);
+                if *c < per_pair {
+                    *c += 1;
+                    res.push(GPath { nodes: vec![(*s, label(*s)), (e1.dst, label(e1.dst))], edges: vec![e1.clone()] });
+                }
+            }
+        }
+        if max_len < 2 {
+            continue;
+        }
+        for e1 in &firsts {
+            if e1.dst == *s {
+                continue;
+            }
+            let mut seconds: Vec<Edge> = out(e1.dst)?.into_iter().filter(|e| kinds.contains(&e.kind)).collect();
+            seconds.sort_by_key(|e| (e.dst, e.kind));
+            for e2 in seconds {
+                if e2.dst == *s || e2.dst == e1.dst || !tset.contains(&e2.dst) {
+                    continue;
+                }
+                let c = per.entry((*s, e2.dst)).or_insert(0);
+                if *c < per_pair {
+                    *c += 1;
+                    res.push(GPath {
+                        nodes: vec![(*s, label(*s)), (e1.dst, label(e1.dst)), (e2.dst, label(e2.dst))],
+                        edges: vec![e1.clone(), e2.clone()],
+                    });
+                }
+            }
+        }
+    }
+    Ok(res)
+}
+
 /// In-memory store: same contract as HydraDB, used for tests and as a fallback.
 #[derive(Default)]
 pub struct MemStore {
@@ -214,47 +269,8 @@ impl GraphStore for MemStore {
         Ok(ids.iter().flat_map(|id| self.g.neighbors(*id)).collect())
     }
     fn paths(&mut self, sources: &[(u64, String)], targets: &[(u64, String)], kinds: &[EdgeKind], max_len: usize, per_pair: usize) -> anyhow::Result<Vec<GPath>> {
-        let tset: std::collections::HashSet<u64> = targets.iter().map(|t| t.0).collect();
-        let label = |id: u64| self.g.ents.get(&id).map(|e| e.label());
-        let mut out = Vec::new();
-        let mut per: HashMap<(u64, u64), usize> = HashMap::new();
-        for (s, _) in sources {
-            let mut firsts: Vec<Edge> = self.g.neighbors(*s).into_iter().filter(|e| kinds.contains(&e.kind)).collect();
-            firsts.sort_by_key(|e| (e.dst, e.kind));
-            for e1 in &firsts {
-                if e1.dst != *s && tset.contains(&e1.dst) {
-                    let c = per.entry((*s, e1.dst)).or_insert(0);
-                    if *c < per_pair {
-                        *c += 1;
-                        out.push(GPath { nodes: vec![(*s, label(*s)), (e1.dst, label(e1.dst))], edges: vec![e1.clone()] });
-                    }
-                }
-            }
-            if max_len < 2 {
-                continue;
-            }
-            for e1 in &firsts {
-                if e1.dst == *s {
-                    continue;
-                }
-                let mut seconds: Vec<Edge> = self.g.neighbors(e1.dst).into_iter().filter(|e| kinds.contains(&e.kind)).collect();
-                seconds.sort_by_key(|e| (e.dst, e.kind));
-                for e2 in seconds {
-                    if e2.dst == *s || e2.dst == e1.dst || !tset.contains(&e2.dst) {
-                        continue;
-                    }
-                    let c = per.entry((*s, e2.dst)).or_insert(0);
-                    if *c < per_pair {
-                        *c += 1;
-                        out.push(GPath {
-                            nodes: vec![(*s, label(*s)), (e1.dst, label(e1.dst)), (e2.dst, label(e2.dst))],
-                            edges: vec![e1.clone(), e2.clone()],
-                        });
-                    }
-                }
-            }
-        }
-        Ok(out)
+        let g = &self.g;
+        walk_paths(|id| Ok(g.neighbors(id)), |id| g.ents.get(&id).map(|e| e.label()), sources, targets, kinds, max_len, per_pair)
     }
     fn degrees(&mut self, space: u8, kind: EdgeKind) -> anyhow::Result<std::sync::Arc<HashMap<u64, usize>>> {
         if let Some(d) = self.degree_cache.get(&(space, kind)) {

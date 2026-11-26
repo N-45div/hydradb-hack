@@ -162,7 +162,7 @@ HydraDB specifics we built around:
 | `GET /v1/repos/:repo/memory` | learned weights, top learned edges, graph size |
 | `GET /v1/results`, `GET /v1/demo`, `POST /v1/demo/learn` | benchmark data and the live learning demo |
 
-Set `PAGEFAULT_API_KEY` to require a bearer token on session endpoints.
+Set `PAGEFAULT_API_KEY` to require a bearer token on session endpoints (on every `/v1` route in [local mode](#run-locally), where it is required).
 
 ## pi extension
 
@@ -186,8 +186,32 @@ Every push to `main` also builds and publishes this image to GHCR (`.github/work
 Local development:
 ```bash
 # HydraDB: see github.com/hydra-db/hydradb "Run a local server" (needs LAGraph: scripts/install_lagraph.sh /opt/lagraph)
-cargo run --release --bin server     # HYDRADB_URL, HYDRADB_TOKEN, PAGEFAULT_STORE=hydra|memory
+cargo run --release --bin server     # HYDRADB_URL, HYDRADB_TOKEN, PAGEFAULT_STORE=hydra|sqlite|memory
 ```
+
+## Run locally
+
+One binary, one SQLite file, no HydraDB and no Docker. Download `pagefault-server-<target>` from a [release](https://github.com/N-45div/hydradb-hack/releases) (Linux and Windows x86_64, built by `.github/workflows/release.yml` on every `v*` tag), or build it with `cargo build --release --bin server`.
+
+```bash
+PAGEFAULT_API_KEY=$(openssl rand -hex 32) pagefault-server --host 127.0.0.1 --port 8080
+# then call the API with: Authorization: Bearer $PAGEFAULT_API_KEY
+```
+
+Binding to a loopback address (`--host 127.0.0.1`, `::1` or `localhost`) turns on **local mode**:
+
+| Env var (flag) | Local mode | Default otherwise |
+|---|---|---|
+| `PAGEFAULT_HOST` (`--host`) | `127.0.0.1` | `0.0.0.0` |
+| `PORT` (`--port`) | `8080`; pass any free port | `8080` |
+| `PAGEFAULT_API_KEY` (`--api-key`) | **required**, checked on every `/v1` route | optional, session routes only |
+| `PAGEFAULT_STORE` (`--store`) | `sqlite` | `hydra` |
+| `PAGEFAULT_DB` (`--db`) | SQLite file; default `pagefault/pagefault.db` in the user's local data folder (`%LOCALAPPDATA%`, `~/Library/Application Support`, `$XDG_DATA_HOME` or `~/.local/share`) | |
+| `PAGEFAULT_DASHBOARD` (`--dashboard`, `--no-dashboard`) | off: no dashboard, `/v1/results` or `/v1/demo*` | on |
+
+The SQLite store keeps everything the HydraDB store keeps (entities, weighted edges, fault counts and per-repo feature weights), so a restart resumes learning. It runs in WAL mode in one file, which is checkpointed and closed on Ctrl-C or SIGTERM. `cargo test` runs one store test suite against both the SQLite and in-memory stores.
+
+**Privacy.** In local mode with the SQLite store, nothing leaves the machine. The server listens on loopback only, has no CORS, loads no demo and makes no outbound connections: it refuses to start with a non-loopback `HYDRADB_URL`. There are no LLM calls and no telemetry. Tool output you send is stored only in the SQLite file you chose.
 
 ## Under load
 
@@ -199,6 +223,7 @@ cargo run --release --bin server     # HYDRADB_URL, HYDRADB_TOKEN, PAGEFAULT_STO
 crates/pagefault/src/
   extract.rs  adapter.rs   entities from agent steps / any harness's tool calls
   graph.rs    hydra.rs     repo graph, HydraDB store
+  sqlite.rs                local single-file store
   policy.rs   learn.rs     page-in scoring, online learning
   sim.rs      experiment.rs  compaction replay, page-fault ground truth, benchmark
   service.rs  bin/server.rs  HTTP API
