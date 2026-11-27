@@ -208,6 +208,15 @@ Binding to a loopback address (`--host 127.0.0.1`, `::1` or `localhost`) turns o
 | `PAGEFAULT_STORE` (`--store`) | `sqlite` | `hydra` |
 | `PAGEFAULT_DB` (`--db`) | SQLite file; default `pagefault/pagefault.db` in the user's local data folder (`%LOCALAPPDATA%`, `~/Library/Application Support`, `$XDG_DATA_HOME` or `~/.local/share`) | |
 | `PAGEFAULT_DASHBOARD` (`--dashboard`, `--no-dashboard`) | off: no dashboard, `/v1/results` or `/v1/demo*` | on |
+| `PAGEFAULT_EXIT_ON_STDIN_EOF=1` (`--exit-on-stdin-eof`) | off | off |
+| `PAGEFAULT_PARENT_PID` (`--parent-pid`) | unset | unset |
+
+`pagefault-server --version` (or `-V`) prints the version and exits; `GET /healthz` answers `ok` while the server runs.
+
+**Running as a child process.** When an app starts the server as a child process, it can make the server stop when the app goes away, even if the app crashes and never sends a signal. Both options are off unless set, and both shut down the same way as SIGTERM: in-flight requests finish and the SQLite file is checkpointed and closed.
+
+- `PAGEFAULT_EXIT_ON_STDIN_EOF=1` (`--exit-on-stdin-eof`): the app spawns the server with a pipe as its stdin and keeps the write end open. When the app exits, the operating system closes the pipe, the server reads end-of-file and stops. Anything written to the pipe is ignored. Do not set it when stdin is `/dev/null` or a closed handle (as under most service managers): the server would stop at once.
+- `PAGEFAULT_PARENT_PID=<pid>` (`--parent-pid <pid>`): the server checks every 2 seconds whether that process still exists (on Linux and Windows; on macOS via `ps`) and stops once it does not. Pass the app's own PID.
 
 The SQLite store keeps everything the HydraDB store keeps (entities, weighted edges, fault counts and per-repo feature weights), so a restart resumes learning. It runs in WAL mode in one file, which is checkpointed and closed on Ctrl-C or SIGTERM. `cargo test` runs one store test suite against both the SQLite and in-memory stores.
 

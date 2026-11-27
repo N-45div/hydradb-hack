@@ -20,6 +20,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 
 #[derive(Parser, Clone)]
+#[command(version)]
 struct Args {
     #[arg(long, env = "PORT", default_value_t = 8080)]
     port: u16,
@@ -56,6 +57,15 @@ struct Args {
     /// local mode, where it is mandatory).
     #[arg(long, env = "PAGEFAULT_API_KEY")]
     api_key: Option<String>,
+    /// Shut down gracefully when stdin reaches EOF. For an app that starts the
+    /// server as a child process and keeps a pipe to its stdin open: when the
+    /// app exits, the pipe closes and the server stops. Off by default.
+    #[arg(long, env = "PAGEFAULT_EXIT_ON_STDIN_EOF", value_parser = clap::builder::BoolishValueParser::new())]
+    exit_on_stdin_eof: bool,
+    /// Shut down gracefully once the process with this PID no longer exists
+    /// (checked every 2 seconds).
+    #[arg(long, env = "PAGEFAULT_PARENT_PID")]
+    parent_pid: Option<u32>,
 }
 
 impl Args {
@@ -420,6 +430,7 @@ async fn main() -> anyhow::Result<()> {
         app = app.layer(CorsLayer::permissive());
     }
     let app = app.with_state(shared.clone());
+    let stop = watch_parent(&a);
     let listener = tokio::net::TcpListener::bind((a.host.trim_start_matches('[').trim_end_matches(']'), a.port)).await?;
     eprintln!(
         "pagefault listening on {} (store: {}, dashboard: {}{})",
@@ -428,7 +439,7 @@ async fn main() -> anyhow::Result<()> {
         if a.dashboard() { "on" } else { "off" },
         if a.local() { ", local mode" } else { "" }
     );
-    axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
+    axum::serve(listener, app).with_graceful_shutdown(shutdown(stop)).await?;
     // Close the store: SQLite checkpoints its WAL back into the one database file.
     tokio::task::spawn_blocking(move || {
         if let Ok(mut svc) = shared.0.lock() {
@@ -442,8 +453,9 @@ async fn main() -> anyhow::Result<()> {
     std::process::exit(0)
 }
 
-/// Resolves on Ctrl-C, or SIGTERM on Unix (what process managers send).
-async fn shutdown() {
+/// Resolves on Ctrl-C, SIGTERM on Unix (what process managers send), or a
+/// message from one of the parent watchers.
+async fn shutdown(mut stop: tokio::sync::mpsc::UnboundedReceiver<String>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -455,9 +467,92 @@ async fn shutdown() {
     };
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
+    let watched = async {
+        match stop.recv().await {
+            Some(why) => eprintln!("{why}, shutting down"),
+            // No watcher was asked for.
+            None => std::future::pending::<()>().await,
+        }
+    };
     tokio::select! {
         _ = ctrl_c => {}
         _ = term => {}
+        _ = watched => {}
+    }
+}
+
+/// Start the opt-in watchers for the process that launched the server. Each one
+/// sends the reason to stop; the channel closes at once if none is running.
+fn watch_parent(a: &Args) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    if a.exit_on_stdin_eof {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 4096];
+            // Input is ignored; only the end of the stream matters.
+            let why = loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break "stdin closed".to_string(),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => break format!("stdin unreadable ({e})"),
+                }
+            };
+            let _ = tx.send(why);
+        });
+    }
+    if let Some(pid) = a.parent_pid {
+        let tx = tx.clone();
+        std::thread::spawn(move || loop {
+            if !process_alive(pid) {
+                let _ = tx.send(format!("parent process {pid} exited"));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+    }
+    rx
+}
+
+/// Whether a process with this PID exists. When the answer cannot be
+/// determined, assume it does, so the server never stops by mistake.
+#[cfg(target_os = "linux")]
+fn process_alive(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // Field 3, after the parenthesised name, is the state; a zombie has exited.
+        Ok(stat) => stat.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next()).is_none_or(|st| st != 'Z' && st != 'X'),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_alive(pid: u32) -> bool {
+    match std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() {
+        Ok(o) => {
+            let st = String::from_utf8_lossy(&o.stdout);
+            let st = st.trim();
+            !st.is_empty() && !st.starts_with('Z')
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match out {
+        // CSV rows quote every field, so a live process shows up as "<pid>".
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")),
+        _ => true,
     }
 }
 
@@ -491,6 +586,33 @@ mod tests {
         assert!(args(&["--host", "127.0.0.1", "--dashboard"]).dashboard());
         assert!(!args(&["--host", "0.0.0.0", "--no-dashboard"]).dashboard());
         assert!(default_db_path().ends_with("pagefault/pagefault.db"));
+    }
+
+    #[test]
+    fn version_flag() {
+        for flag in ["--version", "-V"] {
+            let e = Args::try_parse_from(["server", flag]).err().expect("version exits");
+            assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert!(e.to_string().contains(env!("CARGO_PKG_VERSION")), "{e}");
+        }
+    }
+
+    #[test]
+    fn parent_watch_flags() {
+        let a = args(&["--exit-on-stdin-eof", "--parent-pid", "4242"]);
+        assert!(a.exit_on_stdin_eof);
+        assert_eq!(a.parent_pid, Some(4242));
+        assert!(Args::try_parse_from(["server", "--parent-pid", "abc"]).is_err());
+        assert!(Args::try_parse_from(["server", "--exit-on-stdin-eof=1"]).is_err(), "a flag, not an option");
+    }
+
+    #[test]
+    fn process_liveness() {
+        assert!(process_alive(std::process::id()));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(std::process::Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!process_alive(pid));
     }
 
     #[test]
